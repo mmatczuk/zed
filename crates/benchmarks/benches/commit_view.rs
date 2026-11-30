@@ -116,6 +116,7 @@ fn commit_files() -> Vec<CommitFile> {
             CommitFile {
                 path: RepoPath::new(&format!("generated/file_{index}.rs"))
                     .expect("generated path should be valid"),
+                old_path: None,
                 old_text: Some(old_text),
                 new_text: Some(lines.join("\n")),
                 is_binary: false,
