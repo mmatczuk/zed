@@ -2111,7 +2111,6 @@ impl GitPanel {
     fn dragged_selection(
         &self,
         index: usize,
-        entry: &GitStatusEntry,
         repo: &Repository,
         cx: &App,
     ) -> Option<DraggedSelection> {
@@ -2124,6 +2123,7 @@ impl GitPanel {
                 entry_id,
             })
         };
+        let active_selection = selected_entry_for(self.entries.get(index)?.repo_path()?)?;
         let marked_selections = if self.row_is_marked(index) {
             self.marked_entries
                 .iter()
@@ -2136,7 +2136,7 @@ impl GitPanel {
             Arc::default()
         };
         Some(DraggedSelection {
-            active_selection: selected_entry_for(&entry.repo_path)?,
+            active_selection,
             marked_selections,
         })
     }
@@ -8917,6 +8917,7 @@ impl GitPanel {
                                                 entry,
                                                 has_write_access,
                                                 show_checkbox,
+                                                repo,
                                                 window,
                                                 cx,
                                             ));
@@ -9471,9 +9472,15 @@ impl GitPanel {
             )
         };
 
-        let dragged_selection = self.dragged_selection(ix, entry, repo, cx);
-        let dragged_icon = file_icon.clone();
-        let dragged_filename: SharedString = display_name.clone().into();
+        let id_for_diff_stat = id.clone();
+        let row = self.draggable_row(
+            ix,
+            id,
+            file_icon.clone(),
+            display_name.clone().into(),
+            repo,
+            cx,
+        );
 
         let folder_indicator = settings.folder_indicator;
         let name_row = h_flex()
@@ -9528,11 +9535,7 @@ impl GitPanel {
                 }
             });
 
-        let id_for_diff_stat = id.clone();
-
-        h_flex()
-            .id(id)
-            .h(self.list_item_height())
+        row.h(self.list_item_height())
             .w_full()
             .pl_2p5()
             .pr_1()
@@ -9622,16 +9625,6 @@ impl GitPanel {
                         ),
                 )
             })
-            .when_some(dragged_selection, |this, dragged_selection| {
-                this.on_drag(dragged_selection, move |selection, click_offset, _, cx| {
-                    cx.new(|_| DraggedGitEntryView {
-                        icon: dragged_icon.clone(),
-                        filename: dragged_filename.clone(),
-                        entry_count: selection.items().count(),
-                        click_offset,
-                    })
-                })
-            })
             .on_click({
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.modifiers().shift {
@@ -9673,6 +9666,7 @@ impl GitPanel {
         entry: &GitTreeDirEntry,
         has_write_access: bool,
         show_checkbox: bool,
+        repo: &Repository,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -9727,14 +9721,15 @@ impl GitPanel {
             IconName::Folder
         };
 
-        let stage_status = if let Some(repo) = &self.active_repository {
-            self.stage_status_for_directory(entry, repo.read(cx))
-        } else {
-            util::debug_panic!(
-                "Won't have entries to render without an active repository in Git Panel"
-            );
-            StageStatus::PartiallyStaged
-        };
+        let row = self.draggable_row(
+            ix,
+            id,
+            folder_indicators.icon.clone(),
+            entry.name.clone(),
+            repo,
+            cx,
+        );
+        let stage_status = self.stage_status_for_directory(entry, repo);
 
         let stage_intent = StageIntent::for_section(entry.key.section);
         let resolved_conflict = self.is_resolved_conflict(ix, cx);
@@ -9773,9 +9768,7 @@ impl GitPanel {
                 indicators
             }))
             .child(self.entry_label(entry.name.clone(), label_color).truncate());
-        h_flex()
-            .id(id)
-            .h(self.list_item_height())
+        row.h(self.list_item_height())
             .min_w_0()
             .w_full()
             .pl_2p5()
@@ -9858,6 +9851,29 @@ impl GitPanel {
                 }),
             )
             .into_any_element()
+    }
+
+    fn draggable_row(
+        &self,
+        index: usize,
+        id: ElementId,
+        icon: Option<SharedString>,
+        filename: SharedString,
+        repo: &Repository,
+        cx: &App,
+    ) -> gpui::Stateful<Div> {
+        h_flex()
+            .id(id)
+            .when_some(self.dragged_selection(index, repo, cx), |row, selection| {
+                row.on_drag(selection, move |selection, click_offset, _, cx| {
+                    cx.new(|_| DraggedGitEntryView {
+                        icon: icon.clone(),
+                        filename: filename.clone(),
+                        entry_count: selection.items().count(),
+                        click_offset,
+                    })
+                })
+            })
     }
 
     fn path_formatted(
@@ -19141,19 +19157,6 @@ mod tests {
         init_test(cx);
         let (_fs, _project, panel, mut cx) = setup_flat_marks_fixture(cx).await;
 
-        fn dragged_paths(panel: &GitPanel, path: &str, cx: &App) -> HashSet<RepoPath> {
-            let index = entry_index_for_repo_path(panel, &repo_path(path)).unwrap();
-            let entry = panel.entries[index].status_entry().unwrap();
-            let repo = panel.active_repository.as_ref().unwrap().read(cx);
-            let selection = panel.dragged_selection(index, entry, repo, cx).unwrap();
-            let project = panel.project.read(cx);
-            selection
-                .items()
-                .map(|item| project.path_for_entry(item.entry_id, cx).unwrap())
-                .map(|project_path| repo.project_path_to_repo_path(&project_path, cx).unwrap())
-                .collect()
-        }
-
         panel.update_in(&mut cx, |panel, _window, cx| {
             mark_file(panel, "a.txt");
             mark_file(panel, "b.txt");
@@ -19169,6 +19172,85 @@ mod tests {
                 "dragging an unmarked row should carry only that row",
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_dragged_directory_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().tree_view = Some(true);
+                });
+            });
+        });
+        let (fs, project, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "src": {"lib.rs": ""}, "top.txt": ""}),
+            &[
+                ("src/lib.rs", StatusCode::Modified),
+                ("top.txt", StatusCode::Modified),
+            ],
+        )
+        .await;
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            let deleted_path = repo_path("gone/file.txt");
+            state
+                .head_contents
+                .insert(deleted_path.clone(), b"gone".to_vec());
+            state.index_contents.insert(deleted_path, b"gone".to_vec());
+        })
+        .unwrap();
+        settle_git_panel(&project, &panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let index = directory_index_for_repo_path(panel, &repo_path("src")).unwrap();
+            let directory = panel.entries[index].directory_entry().unwrap();
+            assert!(directory.expanded);
+            assert_eq!(
+                dragged_paths(panel, "src", cx),
+                HashSet::from_iter([repo_path("src")])
+            );
+            let key = directory.key.clone();
+            panel.toggle_directory(&key, window, cx);
+        });
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, _, cx| {
+            let index = directory_index_for_repo_path(panel, &repo_path("src")).unwrap();
+            assert!(!panel.entries[index].directory_entry().unwrap().expanded);
+            mark_file(panel, "top.txt");
+            assert_eq!(
+                dragged_paths(panel, "src", cx),
+                HashSet::from_iter([repo_path("src")])
+            );
+            panel.mark_row(index);
+            assert_eq!(
+                dragged_paths(panel, "src", cx),
+                HashSet::from_iter([repo_path("src"), repo_path("top.txt")]),
+            );
+
+            let missing = directory_index_for_repo_path(panel, &repo_path("gone")).unwrap();
+            let repo = panel.active_repository.as_ref().unwrap().read(cx);
+            assert!(panel.dragged_selection(missing, repo, cx).is_none());
+        });
+    }
+
+    fn dragged_paths(panel: &GitPanel, path: &str, cx: &App) -> HashSet<RepoPath> {
+        let path = repo_path(path);
+        let index = panel
+            .entries
+            .iter()
+            .position(|entry| entry.repo_path() == Some(&path))
+            .unwrap();
+        let repo = panel.active_repository.as_ref().unwrap().read(cx);
+        let selection = panel.dragged_selection(index, repo, cx).unwrap();
+        let project = panel.project.read(cx);
+        selection
+            .items()
+            .map(|item| project.path_for_entry(item.entry_id, cx).unwrap())
+            .map(|project_path| repo.project_path_to_repo_path(&project_path, cx).unwrap())
+            .collect()
     }
 
     #[gpui::test]
